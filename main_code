@@ -1,0 +1,636 @@
+model imp_astar_dwa_shapes
+
+////////////////////////////////////////////////////////////
+// GLOBAL
+////////////////////////////////////////////////////////////
+
+global {
+
+	int grid_size <- 26;
+	geometry shape <- square(grid_size);
+
+	// Same start and goal for both robots
+	point start_pos <- {1, 1};
+	point goal_pos  <- {24, 24};
+
+	float astar_time <- 0;
+	float dwa_time   <- 0;
+
+	bool astar_done <- false;
+	bool dwa_done   <- false;
+
+	// Metrics
+	int   astar_replans     <- 0;
+	float astar_path_length <- 0.0;
+	float dwa_path_length   <- 0.0;
+	int   dwa_stuck_events  <- 0;
+
+	// A* globals
+	list               astar_path   <- list([]);
+	list               astar_open   <- list([]);
+	map<string,float>  astar_g      <- map([]);
+	map<string,string> astar_parent <- map([]);
+	list               astar_closed <- list([]);
+
+	reflex timer {
+		if (!astar_done) { astar_time <- astar_time + 1; }
+		if (!dwa_done)   { dwa_time   <- dwa_time   + 1; }
+	}
+
+	// ------------------------------------------------------------------
+	// IMPROVED A* — epsilon-A* with octile heuristic
+	// ------------------------------------------------------------------
+	float astar_epsilon <- 1.3;
+
+	action compute_astar (point src, point tgt) {
+		astar_open   <- list([]);
+		astar_g      <- map([]);
+		astar_parent <- map([]);
+		astar_closed <- list([]);
+		astar_path   <- list([]);
+
+		int gx <- int(tgt.x);
+		int gy <- int(tgt.y);
+		string sk <- "" + int(src.x) + "_" + int(src.y);
+		astar_g[sk] <- 0.0;
+		astar_open <+ ("0.0|" + int(src.x) + "|" + int(src.y));
+		bool found <- false;
+
+		loop while: length(astar_open) > 0 and !found {
+			string best_entry <- string(first(astar_open));
+			float  best_f     <- 1.0e18;
+			loop e over: astar_open {
+				string se <- string(e);
+				list   te <- se split_with "|";
+				float  fe <- float(string(te[0]));
+				if (fe < best_f) { best_f <- fe; best_entry <- se; }
+			}
+			astar_open >- best_entry;
+
+			list   bp <- best_entry split_with "|";
+			int    cx <- int(string(bp[1]));
+			int    cy <- int(string(bp[2]));
+			string ck <- "" + cx + "_" + cy;
+
+			if (ck in astar_closed) { continue; }
+			astar_closed <+ ck;
+			if (cx = gx and cy = gy) { found <- true; break; }
+
+			loop ddx from: -1 to: 1 {
+				loop ddy from: -1 to: 1 {
+					if (ddx = 0 and ddy = 0) { continue; }
+					int nx <- cx + ddx;
+					int ny <- cy + ddy;
+					if (nx < 0 or ny < 0 or nx >= grid_size or ny >= grid_size) { continue; }
+					string nk <- "" + nx + "_" + ny;
+					if (nk in astar_closed) { continue; }
+
+					bool blk <- false;
+					loop obs over: obstacle {
+						if (!obs.moving and obs.shape_geom overlaps {nx, ny}) {
+							blk <- true; break;
+						}
+					}
+					if (blk) { continue; }
+
+					float step <- (ddx = 0 or ddy = 0) ? 1.0 : 1.414;
+					float gcur <- (astar_g contains_key ck) ? float(astar_g[ck]) : 1.0e9;
+					float ng   <- gcur + step;
+					int   abx  <- abs(nx - gx);
+					int   aby  <- abs(ny - gy);
+					float h    <- astar_epsilon * (float(abx + aby) + (1.414 - 2.0) * float(min(abx, aby)));
+					float nf   <- ng + h;
+
+					if (!(astar_g contains_key nk) or ng < float(astar_g[nk])) {
+						astar_g[nk]      <- ng;
+						astar_parent[nk] <- ck;
+						astar_open <+ ("" + nf + "|" + nx + "|" + ny);
+					}
+				}
+			}
+		}
+
+		if (!found) { write "A*: no path found!"; return; }
+
+		string cur     <- "" + gx + "_" + gy;
+		string src_key <- "" + int(src.x) + "_" + int(src.y);
+		list   rev     <- list([]);
+		rev <+ tgt;
+		loop while: cur != src_key {
+			if (!(astar_parent contains_key cur)) { break; }
+			cur <- string(astar_parent[cur]);
+			list cp <- cur split_with "_";
+			rev <+ {float(string(cp[0])), float(string(cp[1]))};
+		}
+		int rlen <- length(rev);
+		loop i from: 0 to: rlen - 1 { astar_path <+ rev[rlen - 1 - i]; }
+	}
+
+	// ------------------------------------------------------------------
+	// MAP DESIGN — two physically separated corridors, both reach goal
+	//
+	//  A* corridor  → RIGHT side: x=15..24, travels down-right
+	//  DWA corridor → LEFT side:  x=1..9,   travels left-down
+	//
+	//  Separator: tall wall at x=11, y=0..19  (gap at y=20..24 for A* entry)
+	//  Blocker:   horizontal wall at y=3, x=12..24  (forces A* to go down first)
+	//  This means A* MUST go right along y=1..2, then descend through y=20..24
+	//  DWA waypoints steer it through x=1..9 the whole way down then right to goal
+	//
+	//  Shape obstacles pepper both corridors for visual interest.
+	// ------------------------------------------------------------------
+	init {
+
+		// ── 1. TALL VERTICAL SEPARATOR  x=11, y=1..19 ────────────────────
+		//    Leaves gap at y=20..24 which A* uses to cross to the goal side
+		loop oy from: 1 to: 19 {
+			create obstacle {
+				location  <- {11, oy};
+				moving    <- false;
+				obs_shape <- "wall_v";
+			}
+		}
+
+		// ── 2. TOP HORIZONTAL BLOCKER  y=3, x=12..24 ─────────────────────
+		//    Prevents A* from cutting straight across the top
+		//    Forces A* to travel along y=1, enter right corridor via x>11
+		loop ox from: 12 to: 24 {
+			create obstacle {
+				location  <- {ox, 3};
+				moving    <- false;
+				obs_shape <- "wall_h";
+			}
+		}
+
+		// ── 3. MID HORIZONTAL BLOCKER  y=13, x=12..22 ────────────────────
+		//    Breaks up the right corridor — A* must navigate around it
+		loop ox from: 12 to: 22 {
+			create obstacle {
+				location  <- {ox, 13};
+				moving    <- false;
+				obs_shape <- "wall_h";
+			}
+		}
+
+		// ── 4. L-SHAPE in right corridor  (around x=17, y=7..9) ──────────
+		list l_pts <- [{17,7},{17,8},{17,9},{18,9},{19,9}];
+		loop pt over: l_pts {
+			create obstacle {
+				location  <- point(pt);
+				moving    <- false;
+				obs_shape <- "L";
+			}
+		}
+
+		// ── 5. T-SHAPE in right corridor lower  (x=14..18, y=17) ─────────
+		list t_pts <- [{14,17},{15,17},{16,17},{17,17},{18,17},{16,16},{16,18}];
+		loop pt over: t_pts {
+			create obstacle {
+				location  <- point(pt);
+				moving    <- false;
+				obs_shape <- "T";
+			}
+		}
+
+		// ── 6. CIRCLE in left corridor  centre=(5,9), radius=2 ───────────
+		loop cx2 from: 3 to: 7 {
+			loop cy2 from: 7 to: 11 {
+				if (sqrt(float((cx2-5)^2 + (cy2-9)^2)) <= 2.0) {
+					create obstacle {
+						location  <- {cx2, cy2};
+						moving    <- false;
+						obs_shape <- "circle";
+					}
+				}
+			}
+		}
+
+		// ── 7. DIAMOND in left corridor lower  centre=(5,17), radius=2 ───
+		loop cx3 from: 3 to: 7 {
+			loop cy3 from: 15 to: 19 {
+				if (abs(cx3-5) + abs(cy3-17) <= 2) {
+					create obstacle {
+						location  <- {cx3, cy3};
+						moving    <- false;
+						obs_shape <- "diamond";
+					}
+				}
+			}
+		}
+
+		// ── 8. SMALL WALL block near bottom-left  x=2..8, y=21 ───────────
+		loop ox from: 2 to: 8 {
+			create obstacle {
+				location  <- {ox, 21};
+				moving    <- false;
+				obs_shape <- "wall_h";
+			}
+		}
+
+		// ── 9. DYNAMIC obstacles ──────────────────────────────────────────
+		create obstacle {   // left corridor mid, bounces vertically
+			location  <- {3, 5};   moving <- true;
+			obs_shape <- "dyn";    direction <- 1; axis_y <- true;
+		}
+		create obstacle {   // right corridor mid, bounces vertically
+			location  <- {20, 8};  moving <- true;
+			obs_shape <- "dyn";    direction <- -1; axis_y <- true;
+		}
+		create obstacle {   // near goal, bounces horizontally
+			location  <- {20, 22}; moving <- true;
+			obs_shape <- "dyn";    direction <- 1; axis_y <- false;
+		}
+
+		// A* will route: start → right along y=1 → down x=12..24 → goal
+		do compute_astar(start_pos, goal_pos);
+		write "A* initial path nodes: " + length(astar_path);
+
+		create uav_astar { location <- copy(start_pos); }
+		create uav_dwa   { location <- copy(start_pos); }
+	}
+}
+
+////////////////////////////////////////////////////////////
+// OBSTACLE
+////////////////////////////////////////////////////////////
+
+species obstacle {
+
+	string obs_shape <- "wall_h";
+	bool   moving    <- false;
+	int    direction <- 1;
+	bool   axis_y    <- true;
+
+	geometry shape_geom -> square(1) at_location location;
+
+	reflex move when: moving {
+		float nx <- location.x + (axis_y ? 0.0 : float(direction));
+		float ny <- location.y + (axis_y ? float(direction) : 0.0);
+		if (axis_y) {
+			if (ny >= world.grid_size - 2 or ny <= 1) { direction <- -direction; ny <- location.y + float(direction); }
+		} else {
+			if (nx >= world.grid_size - 2 or nx <= 1) { direction <- -direction; nx <- location.x + float(direction); }
+		}
+		location <- {nx, ny};
+	}
+
+	aspect default {
+		rgb fill_c <- #red;
+		if (obs_shape = "wall_v")  { fill_c <- rgb(200, 30,  30);  }
+		if (obs_shape = "wall_h")  { fill_c <- rgb(180, 0,   0);   }
+		if (obs_shape = "L")       { fill_c <- rgb(160, 80,  0);   }
+		if (obs_shape = "circle")  { fill_c <- rgb(180, 60,  180); }
+		if (obs_shape = "diamond") { fill_c <- rgb(100, 0,   180); }
+		if (obs_shape = "T")       { fill_c <- rgb(0,   120, 160); }
+		if (obs_shape = "dyn")     { fill_c <- #orange; }
+
+		if      (obs_shape = "circle")  { draw circle(0.5)                color: fill_c border: #black; }
+		else if (obs_shape = "diamond") { draw square(0.85) rotated_by 45 color: fill_c border: #black; }
+		else if (obs_shape = "dyn")     { draw circle(0.55)               color: fill_c border: #black; }
+		else                            { draw square(0.92)                color: fill_c border: #black; }
+	}
+}
+
+////////////////////////////////////////////////////////////
+// UAV A* — navigates RIGHT corridor via epsilon-A*
+////////////////////////////////////////////////////////////
+
+species uav_astar {
+
+	int  path_idx     <- 0;
+	list my_path      <- list([]);
+	bool needs_replan <- false;
+	int  lookahead    <- 5;
+	list trail        <- list([]);   // records every visited position permanently
+
+	init {
+		my_path  <- copy(world.astar_path);
+		path_idx <- 0;
+		trail   <+ copy(world.start_pos);
+	}
+
+	reflex check_path when: !world.astar_done {
+		int  check_end  <- min(path_idx + lookahead, length(my_path) - 1);
+		bool threatened <- false;
+		loop wi from: path_idx to: check_end {
+			point wp <- point(my_path[wi]);
+			loop obs over: obstacle {
+				if (obs.moving and obs.location distance_to wp < 1.2) { threatened <- true; break; }
+			}
+			if (threatened) { break; }
+		}
+		if (threatened) { needs_replan <- true; }
+	}
+
+	reflex replan when: needs_replan and !world.astar_done {
+		point replan_src <- copy(location);
+		point replan_tgt <- copy(world.goal_pos);
+		ask world { do compute_astar(replan_src, replan_tgt); }
+		my_path      <- copy(world.astar_path);
+		path_idx     <- 0;
+		needs_replan <- false;
+		world.astar_replans <- world.astar_replans + 1;
+		write "A*: replanned (total=" + world.astar_replans + ")";
+	}
+
+	reflex move when: !world.astar_done {
+		if (length(my_path) = 0 or path_idx >= length(my_path) - 1) {
+			if (location distance_to world.goal_pos < 1.0) {
+				world.astar_done <- true;
+				write "=== A* done | steps=" + world.astar_time + " | replans=" + world.astar_replans
+				    + " | dist=" + with_precision(world.astar_path_length, 2) + " ===";
+			}
+			return;
+		}
+
+		point next_wp <- point(my_path[path_idx + 1]);
+		bool wait_now <- false;
+		loop obs over: obstacle {
+			if (obs.moving and obs.location distance_to next_wp < 0.9) { wait_now <- true; break; }
+		}
+
+		if (!wait_now) {
+			world.astar_path_length <- world.astar_path_length + (location distance_to next_wp);
+			location <- next_wp;
+			path_idx <- path_idx + 1;
+			trail   <+ copy(location);
+		}
+
+		if (location distance_to world.goal_pos < 1.0) {
+			world.astar_done <- true;
+			write "=== A* done | steps=" + world.astar_time + " | replans=" + world.astar_replans
+			    + " | dist=" + with_precision(world.astar_path_length, 2) + " ===";
+		}
+	}
+
+	aspect default {
+		// Permanent trail — drawn from the stored trail list, always visible
+		if (length(trail) > 1) {
+			loop i from: 0 to: length(trail) - 2 {
+				draw line([point(trail[i]), point(trail[i + 1])]) color: #cyan width: 2;
+			}
+		}
+		// Remaining planned path (faded) — only while still moving
+		if (!world.astar_done and path_idx < length(my_path) - 1) {
+			loop i from: path_idx to: length(my_path) - 2 {
+				draw line([point(my_path[i]), point(my_path[i + 1])]) color: rgb(0, 200, 255, 100) width: 1;
+			}
+		}
+		draw triangle(1.3) color: #blue;
+		draw "A*" at: location + {-0.4, -0.9} color: #white font: font("Arial", 8, #bold);
+	}
+}
+
+////////////////////////////////////////////////////////////
+// UAV DWA — navigates LEFT corridor using sequential waypoints
+//
+// Waypoint route through the left corridor (x <= 10):
+//   WP0 {1,1} start
+//   WP1 {2,6}   — slip below dynamic obstacle, hug left wall
+//   WP2 {8,12}  — pass the circle cluster going right-of-it
+//   WP3 {2,14}  — dip left of diamond cluster
+//   WP4 {9,20}  — slip below diamond, cross the y=21 wall gap (x=9..10 open)
+//   WP5 {9,23}  — bottom-left corner approach
+//   WP6 {24,24} — the actual goal (full freedom once past all left obstacles)
+//
+// No zone_penalty is used — waypoints alone provide corridor guidance.
+// DWA's APF + revisit penalty handles local obstacle avoidance around each WP.
+////////////////////////////////////////////////////////////
+
+species uav_dwa {
+
+	list  trail            <- list([]);
+	map<string,int> vcount <- map([]);
+	int   stuck_timer      <- 0;
+	point last_dir         <- {1, 1};
+	float apf_weight       <- 1.2;
+
+	// Sequential waypoints — DWA chases current WP then advances
+	list  waypoints   <- [{2.0,6.0}, {8.0,12.0}, {2.0,14.0}, {9.0,20.0}, {9.0,23.0}, {24.0,24.0}];
+	int   wp_idx      <- 0;
+	float wp_radius   <- 2.0;   // advance to next WP when within this distance
+
+	reflex move when: !world.dwa_done {
+
+		trail <+ copy(location);
+
+		if (location distance_to world.goal_pos < 1.5) {
+			world.dwa_done <- true;
+			write "=== DWA done | steps=" + world.dwa_time + " | stuck=" + world.dwa_stuck_events
+			    + " | dist=" + with_precision(world.dwa_path_length, 2) + " ===";
+			return;
+		}
+
+		// Advance waypoint index when close enough
+		if (wp_idx < length(waypoints) - 1) {
+			point cur_wp <- point(waypoints[wp_idx]);
+			if (location distance_to cur_wp < wp_radius) { wp_idx <- wp_idx + 1; }
+		}
+		point active_target <- point(waypoints[wp_idx]);
+
+		string loc_key <- "" + int(location.x) + "_" + int(location.y);
+		int vc <- (vcount contains_key loc_key) ? int(vcount[loc_key]) : 0;
+		vcount[loc_key] <- vc + 1;
+
+		point best_move  <- location;
+		float best_score <- 1.0e18;
+		bool  any_valid  <- false;
+
+		loop dx from: -1 to: 1 {
+			loop dy from: -1 to: 1 {
+				if (dx = 0 and dy = 0) { continue; }
+
+				point cand <- {location.x + dx, location.y + dy};
+				if (cand.x < 0 or cand.y < 0 or
+				    cand.x >= world.grid_size or cand.y >= world.grid_size) { continue; }
+
+				bool blocked <- false;
+				loop obs over: obstacle {
+					if (obs.location distance_to cand < 0.65) { blocked <- true; break; }
+				}
+				if (blocked) { continue; }
+
+				any_valid <- true;
+
+				// 1. Distance to current active waypoint
+				float goal_d <- cand distance_to active_target;
+
+				// 2. APF repulsion
+				float apf_rep <- 0.0;
+				loop obs over: obstacle {
+					float d <- cand distance_to obs.location;
+					if (d < 2.5) { apf_rep <- apf_rep + apf_weight / (d + 0.5); }
+				}
+
+				// 3. Heading continuity
+				point move_dir      <- {float(dx), float(dy)};
+				float dot           <- move_dir.x * last_dir.x + move_dir.y * last_dir.y;
+				float heading_bonus <- -0.4 * dot;
+
+				// 4. Revisit penalty
+				string cand_key    <- "" + int(cand.x) + "_" + int(cand.y);
+				int    cand_visits <- (vcount contains_key cand_key) ? int(vcount[cand_key]) : 0;
+				float  revisit_p   <- 2.5 * float(cand_visits);
+
+				// 5. Noise
+				float noise <- rnd(0.5);
+
+				float score <- 5.0 * goal_d + apf_rep + heading_bonus + revisit_p + noise;
+
+				if (score < best_score) {
+					best_score <- score;
+					best_move  <- cand;
+					last_dir   <- {float(dx), float(dy)};
+				}
+			}
+		}
+
+		if (!any_valid or best_move = location) {
+			stuck_timer <- stuck_timer + 1;
+			world.dwa_stuck_events <- world.dwa_stuck_events + 1;
+			last_dir <- {-last_dir.y, last_dir.x};
+
+			if (stuck_timer > 4) {
+				float ang    <- atan2(active_target.y - location.y, active_target.x - location.x);
+				point escape <- {location.x + cos(ang), location.y + sin(ang)};
+				escape <- {
+					max(0.0, min(float(world.grid_size - 1), escape.x)),
+					max(0.0, min(float(world.grid_size - 1), escape.y))
+				};
+				world.dwa_path_length <- world.dwa_path_length + (location distance_to escape);
+				location    <- escape;
+				stuck_timer <- 0;
+			}
+		} else {
+			world.dwa_path_length <- world.dwa_path_length + (location distance_to best_move);
+			location    <- best_move;
+			stuck_timer <- 0;
+		}
+
+		if (location distance_to world.goal_pos < 1.5) {
+			world.dwa_done <- true;
+			write "=== DWA done | steps=" + world.dwa_time + " | stuck=" + world.dwa_stuck_events
+			    + " | dist=" + with_precision(world.dwa_path_length, 2) + " ===";
+		}
+	}
+
+	aspect default {
+		// Draw completed trail
+		if (length(trail) > 1) {
+			loop i from: 0 to: length(trail) - 2 {
+				draw line([point(trail[i]), point(trail[i + 1])]) color: #yellow width: 2;
+			}
+		}
+		// Draw remaining waypoints as small markers
+		loop wi from: wp_idx to: length(waypoints) - 1 {
+			draw circle(0.4) at: point(waypoints[wi]) color: rgb(255, 220, 0, 160) border: #yellow;
+		}
+		draw triangle(1.3) color: #green;
+		draw "DWA" at: location + {-0.5, -0.9} color: #white font: font("Arial", 8, #bold);
+	}
+}
+
+////////////////////////////////////////////////////////////
+// EXPERIMENT
+////////////////////////////////////////////////////////////
+
+experiment main type: gui {
+
+	output {
+
+		display map background: rgb(25, 25, 35) {
+
+			graphics "grid" {
+				loop gx from: 0 to: world.grid_size - 1 {
+					loop gy from: 0 to: world.grid_size - 1 {
+						draw square(1) at: {gx, gy} color: rgb(210, 210, 215) border: rgb(180, 180, 190);
+					}
+				}
+			}
+
+			// Faint corridor shading: LEFT=green, RIGHT=blue
+			graphics "corridors" {
+				loop gx from: 0 to: 10 {
+					loop gy from: 0 to: 25 {
+						draw square(1) at: {gx, gy} color: rgb(180, 255, 180, 50);
+					}
+				}
+				loop gx from: 12 to: 25 {
+					loop gy from: 0 to: 25 {
+						draw square(1) at: {gx, gy} color: rgb(180, 210, 255, 50);
+					}
+				}
+			}
+
+			graphics "markers" {
+				draw circle(0.8) at: world.start_pos color: #lime    border: #white;
+				draw "S" at: world.start_pos + {-0.25, 0.3} color: #black font: font("Arial", 10, #bold);
+				draw circle(0.8) at: world.goal_pos  color: #magenta border: #white;
+				draw "G" at: world.goal_pos  + {-0.25, 0.3} color: #black font: font("Arial", 10, #bold);
+			}
+
+			species obstacle;
+			species uav_astar;
+			species uav_dwa;
+
+			overlay position: {5, 5} size: {330#px, 260#px}
+			        background: rgb(0, 0, 0, 190) transparency: 0.1 border: #gray {
+
+				draw "LEGEND" at: {14#px, 18#px}
+				     color: #white font: font("Arial", 12, #bold);
+
+				draw triangle(9#px) at: {20#px, 42#px} color: #blue;
+				draw "A*  — RIGHT corridor (cyan)"   at: {34#px, 47#px}
+				     color: #cyan font: font("Arial", 10, #plain);
+
+				draw triangle(9#px) at: {20#px, 68#px} color: #green;
+				draw "DWA — LEFT  corridor (yellow)" at: {34#px, 73#px}
+				     color: #yellow font: font("Arial", 10, #plain);
+
+				draw circle(4#px) at: {20#px, 94#px} color: rgb(255,220,0,200);
+				draw "DWA waypoints"                 at: {34#px, 99#px}
+				     color: rgb(255,220,0) font: font("Arial", 10, #plain);
+
+				draw square(9#px) at: {20#px, 118#px} color: rgb(200, 30, 30);
+				draw "Vertical Wall (separator)"     at: {34#px, 123#px}
+				     color: rgb(220, 80, 80) font: font("Arial", 10, #plain);
+
+				draw square(9#px) at: {20#px, 141#px} color: rgb(180, 0, 0);
+				draw "Horizontal Wall"               at: {34#px, 146#px}
+				     color: rgb(200, 80, 80) font: font("Arial", 10, #plain);
+
+				draw square(9#px) at: {20#px, 164#px} color: rgb(160, 80, 0);
+				draw "L-shape"                       at: {34#px, 169#px}
+				     color: rgb(210, 140, 80) font: font("Arial", 10, #plain);
+
+				draw circle(5#px) at: {20#px, 187#px} color: rgb(180, 60, 180);
+				draw "Circle"                        at: {34#px, 192#px}
+				     color: rgb(210, 130, 210) font: font("Arial", 10, #plain);
+
+				draw square(9#px) rotated_by 45 at: {20#px, 210#px} color: rgb(100, 0, 180);
+				draw "Diamond"                       at: {34#px, 215#px}
+				     color: rgb(160, 100, 230) font: font("Arial", 10, #plain);
+
+				draw square(9#px) at: {20#px, 233#px} color: rgb(0, 120, 160);
+				draw "T-shape  |  Dynamic"           at: {34#px, 238#px}
+				     color: rgb(60, 180, 210) font: font("Arial", 10, #plain);
+			}
+		}
+
+		monitor "A*  Steps"        value: int(world.astar_time);
+		monitor "DWA Steps"        value: int(world.dwa_time);
+		monitor "A*  Replans"      value: world.astar_replans;
+		monitor "DWA Stuck Events" value: world.dwa_stuck_events;
+		monitor "A*  Path Length"  value: with_precision(world.astar_path_length, 2);
+		monitor "DWA Path Length"  value: with_precision(world.dwa_path_length, 2);
+		monitor "A*  Reached?"     value: world.astar_done;
+		monitor "DWA Reached?"     value: world.dwa_done;
+
+		display "Steps Chart" {
+			chart "Steps to Goal" type: series {
+				data "A* steps"  value: world.astar_time color: #cyan;
+				data "DWA steps" value: world.dwa_time   color: #yellow;
+			}
+		}
+	}
+}
